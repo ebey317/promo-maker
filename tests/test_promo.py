@@ -70,6 +70,65 @@ def assert_vertical_av(path, expected_seconds):
     assert abs(actual - expected_seconds) < 0.7, (actual, expected_seconds)
 
 
+def test_caption_band_never_covers_footage(tmp_path):
+    from PIL import Image, ImageChops
+
+    page = tmp_path / "app.html"
+    page.write_text(
+        "<html><body style='margin:0;background:#ff00ff'>"
+        "<div style='position:fixed;left:0;right:0;bottom:0;height:200px;background:#00ff00'>"
+        "MESSAGE BOX</div></body></html>"
+    )
+    scene = {"url": page.as_uri(), "title": "Watch the app"}
+    with_caption, without = tmp_path / "with.png", tmp_path / "without.png"
+    promo.screenshot_png(scene, with_caption)
+    promo.screenshot_png({"url": page.as_uri(), "title": ""}, without)
+
+    a, b = Image.open(with_caption).convert("RGB"), Image.open(without).convert("RGB")
+    assert a.size == (1080, 1920)
+    footage_h = 1920 - promo.CAPTION_H
+    # Nothing drawn in the caption band touches the footage above it.
+    top_diff = ImageChops.difference(
+        a.crop((0, 0, 1080, footage_h)), b.crop((0, 0, 1080, footage_h))
+    )
+    assert top_diff.getbbox() is None
+    # With no caption, the band is clean background — no message box there.
+    band = b.crop((0, footage_h, 1080, 1920))
+    assert set(band.getdata()) == {(7, 17, 13)}
+    # Footage fills the frame; it is not a small image floating in empty space.
+    top = b.crop((0, 0, 1080, footage_h))
+    bg = sum(1 for px in top.getdata() if px == (7, 17, 13))
+    assert bg / (1080 * footage_h) < 0.05
+
+
+def test_real_web_app_rendered_frame_has_clean_caption_band(tmp_path, fake_voice):
+    import urllib.request
+    from PIL import Image, ImageStat
+
+    url = "http://100.101.249.96:18143/"
+    try:
+        urllib.request.urlopen(url, timeout=5).close()
+    except Exception:
+        pytest.skip("live web app is unavailable")
+    out = tmp_path / "real.mp4"
+    promo.make({"brand": "TAHUTI", "scenes": [
+        {"type": "screenshot", "url": url, "title": "The real web app", "line": "Look here."}
+    ]}, out)
+    frame = tmp_path / "frame.png"
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-ss", "0.6", "-i", str(out),
+         "-frames:v", "1", str(frame)], check=True
+    )
+    image = Image.open(frame).convert("RGB")
+    assert image.size == (1080, 1920)
+    footage_h = 1920 - promo.CAPTION_H
+    top = image.crop((0, 0, 1080, footage_h))
+    assert sum(ImageStat.Stat(top).var) > 20  # real UI, not empty space
+    band = image.crop((0, footage_h, 1080, 1920))
+    dark = sum(1 for r, g, b in band.getdata() if r < 60 and g < 60 and b < 60)
+    assert dark / (1080 * promo.CAPTION_H) > 0.9  # caption over a dark band
+
+
 def test_title_screenshot_and_recording_match_voice(tmp_path, fake_voice):
     image, video = still(tmp_path), recording(tmp_path)
     spec = {

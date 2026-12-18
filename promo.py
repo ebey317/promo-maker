@@ -12,8 +12,8 @@ with a free OpenRouter model as fallback. It is never hard-wired to a vendor.
 """
 import argparse
 import asyncio
-import base64
 import html
+import io
 import json
 import os
 import re
@@ -24,6 +24,10 @@ import urllib.request
 from pathlib import Path
 
 W, H = 1080, 1920
+# Phone-shaped capture keeps the web app at the size it was designed for;
+# the caption gets its own band, so it can never cover the message box.
+PHONE_W, PHONE_H = 430, 932
+CAPTION_H = 260
 BREATH_S = 0.4
 DEFAULT_MODEL = os.environ.get("PROMO_MODEL", "ollama-cloud:glm-5.3-flash")
 FALLBACK_MODEL = os.environ.get("PROMO_FALLBACK_MODEL", "openrouter:z-ai/glm-5.2:free")
@@ -35,14 +39,6 @@ justify-content:center;align-items:center;font-family:'DejaVu Sans',sans-serif;c
 <div style="font-size:38px;letter-spacing:8px;color:#d9b45a;margin-bottom:70px">{brand}</div>
 <div style="font-size:92px;font-weight:700;line-height:1.15;padding:0 90px">{title}</div>
 </body></html>"""
-
-SCREEN = """<html><body style="margin:0;width:{W}px;height:{H}px;background:#07110d;
-font-family:'DejaVu Sans',sans-serif;color:#f3ecd2">
-<img src="data:image/png;base64,{image}" style="position:absolute;left:0;top:0;width:{W}px;height:{H}px;object-fit:cover">
-<div style="position:absolute;left:0;right:0;bottom:0;padding:48px 56px;
-background:linear-gradient(transparent,rgba(7,17,13,.94));font-size:54px;font-weight:700">{caption}</div>
-</body></html>"""
-
 
 def card_png(brand, title, out):
     from playwright.sync_api import sync_playwright
@@ -71,7 +67,9 @@ def _screenshot_bytes(scene):
 
     with sync_playwright() as p:
         b = p.chromium.launch()
-        pg = b.new_page(viewport={"width": W, "height": H}, device_scale_factor=1)
+        pg = b.new_page(
+            viewport={"width": PHONE_W, "height": PHONE_H}, device_scale_factor=2
+        )
         pg.goto(url, wait_until="domcontentloaded", timeout=30000)
         pg.wait_for_timeout(500)
         data = pg.screenshot()
@@ -79,18 +77,48 @@ def _screenshot_bytes(scene):
     return data
 
 
-def screenshot_png(scene, out):
-    from playwright.sync_api import sync_playwright
+def _caption_lines(text, font, draw, max_width):
+    lines, current = [], ""
+    for word in str(text or "").split():
+        candidate = f"{current} {word}".strip()
+        if not current or draw.textlength(candidate, font=font) <= max_width:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines[:3]
 
-    image = base64.b64encode(_screenshot_bytes(scene)).decode("ascii")
-    with sync_playwright() as p:
-        b = p.chromium.launch()
-        pg = b.new_page(viewport={"width": W, "height": H})
-        pg.set_content(
-            SCREEN.format(W=W, H=H, image=image, caption=html.escape(scene.get("title", "")))
+
+def screenshot_png(scene, out):
+    """Fill the footage area edge to edge; caption lives in its own band."""
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+    source = Image.open(io.BytesIO(_screenshot_bytes(scene))).convert("RGB")
+    footage = ImageOps.fit(
+        source, (W, H - CAPTION_H), method=Image.Resampling.LANCZOS,
+        centering=(0.5, 0.35),  # keep the useful upper UI, drop the bottom tray
+    )
+    frame = Image.new("RGB", (W, H), (7, 17, 13))
+    frame.paste(footage, (0, 0))
+    draw = ImageDraw.Draw(frame)
+    try:
+        font = ImageFont.truetype(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 58
         )
-        pg.screenshot(path=str(out))
-        b.close()
+    except OSError:
+        font = ImageFont.load_default()
+    lines = _caption_lines(scene.get("title", ""), font, draw, W - 120)
+    line_h = 70
+    top = H - CAPTION_H + max(0, (CAPTION_H - len(lines) * line_h) // 2)
+    for index, line in enumerate(lines):
+        box = draw.textbbox((0, 0), line, font=font)
+        draw.text(
+            ((W - (box[2] - box[0])) // 2, top + index * line_h),
+            line, font=font, fill=(242, 234, 217),
+        )
+    frame.save(out)
 
 
 async def speak(text, voice, out):
