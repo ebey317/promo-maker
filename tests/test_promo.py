@@ -4,6 +4,8 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -127,6 +129,132 @@ def test_real_web_app_rendered_frame_has_clean_caption_band(tmp_path, fake_voice
     band = image.crop((0, footage_h, 1080, 1920))
     dark = sum(1 for r, g, b in band.getdata() if r < 60 and g < 60 and b < 60)
     assert dark / (1080 * promo.CAPTION_H) > 0.9  # caption over a dark band
+
+
+SECRET = "VENICE_SECRET_9f7a3d21"
+
+
+class FakeVenice(BaseHTTPRequestHandler):
+    requests = []
+    mode = "success"
+    video = b""
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, payload, content_type="application/json", status=200):
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        type(self).requests.append((self.path, body, self.headers.get("Authorization", "")))
+        if self.path.endswith("/video/quote"):
+            self._send({"quote": 0.3065})
+        elif self.path.endswith("/video/queue"):
+            if type(self).mode == "bad_queue":
+                self._send({"error": "insufficient balance"}, status=402)
+            else:
+                self._send({"model": body["model"], "queue_id": "queue-1",
+                            "download_url": "http://127.0.0.1:%d/video/file" % self.server.server_port})
+        elif self.path.endswith("/video/retrieve"):
+            if type(self).mode == "failed_job":
+                self._send({"status": "FAILED", "error": "content policy"})
+            else:
+                self._send({"status": "COMPLETED"})
+        else:
+            self._send({"error": "unknown path"}, status=404)
+
+    def do_GET(self):
+        type(self).requests.append((self.path, None, self.headers.get("Authorization", "")))
+        if self.path == "/video/file":
+            self._send(type(self).video, content_type="video/mp4")
+        else:
+            self._send({"error": "not found"}, status=404)
+
+
+@pytest.fixture
+def venice(tmp_path):
+    video = tmp_path / "clip.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
+         "-i", "testsrc=size=540x960:rate=15", "-t", "1",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video)], check=True
+    )
+    FakeVenice.requests = []
+    FakeVenice.mode = "success"
+    FakeVenice.video = video.read_bytes()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeVenice)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def test_ai_clip_dry_run_makes_no_request(tmp_path, venice, capsys):
+    out = tmp_path / "dry.mp4"
+    result = promo.fetch_ai_clip(
+        {"prompt": "A ninja opens a browser."}, out,
+        confirm=False, base=venice, key=SECRET,
+    )
+    assert result is False and not out.exists()
+    assert FakeVenice.requests == []
+    printed = capsys.readouterr().out
+    assert "A ninja opens a browser." in printed
+    assert "no network call" in printed
+    assert SECRET not in printed
+
+
+def test_ai_clip_confirm_calls_quote_queue_poll_download(tmp_path, venice, capsys):
+    out = tmp_path / "clip.mp4"
+    result = promo.fetch_ai_clip(
+        {"prompt": "A ninja opens a browser.", "resolution": "480p"}, out,
+        confirm=True, base=venice, key=SECRET, sleep=lambda _: None,
+    )
+    assert result is True and out.read_bytes() == FakeVenice.video
+    paths = [path for path, _body, _auth in FakeVenice.requests]
+    assert paths == [
+        "/video/quote", "/video/queue", "/video/retrieve", "/video/file"
+    ]
+    assert FakeVenice.requests[0][1]["resolution"] == "480p"
+    assert FakeVenice.requests[1][1]["prompt"] == "A ninja opens a browser."
+    assert all(auth == f"Bearer {SECRET}" for _p, _b, auth in FakeVenice.requests[:3])
+    printed = capsys.readouterr().out
+    assert "0.306" in printed
+    assert SECRET not in printed
+
+
+def test_ai_clip_failed_job_is_a_plain_error(tmp_path, venice, capsys):
+    FakeVenice.mode = "failed_job"
+    try:
+        promo.fetch_ai_clip(
+            {"prompt": "A ninja opens a browser."}, tmp_path / "failed.mp4",
+            confirm=True, base=venice, key=SECRET, sleep=lambda _: None,
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "Venice video job failed"
+        assert SECRET not in str(exc)
+    else:
+        raise AssertionError("a failed job must raise")
+    assert SECRET not in capsys.readouterr().out
+
+
+def test_ai_clip_scene_renders_with_caption_and_voice(tmp_path, fake_voice, venice, capsys):
+    spec = {"brand": "TAHUTI", "scenes": [{
+        "type": "ai_clip", "prompt": "A ninja opens a browser.", "title": "AI clip",
+        "line": "Watch this."
+    }]}
+    out = tmp_path / "ai_scene.mp4"
+    promo.make(spec, out)  # no --confirm-spend: dry run, no network
+    assert_vertical_av(out, promo.duration(fake_voice) + promo.BREATH_S)
+    assert FakeVenice.requests == []
+    assert "DRY RUN" in capsys.readouterr().out
 
 
 def test_title_screenshot_and_recording_match_voice(tmp_path, fake_voice):

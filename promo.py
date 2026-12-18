@@ -12,6 +12,7 @@ with a free OpenRouter model as fallback. It is never hard-wired to a vendor.
 """
 import argparse
 import asyncio
+import base64
 import html
 import io
 import json
@@ -20,6 +21,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -32,6 +34,21 @@ BREATH_S = 0.4
 DEFAULT_MODEL = os.environ.get("PROMO_MODEL", "ollama-cloud:glm-5.3-flash")
 FALLBACK_MODEL = os.environ.get("PROMO_FALLBACK_MODEL", "openrouter:z-ai/glm-5.2:free")
 DEFAULT_VOICE = "en-US-JennyNeural"
+
+# Venice video clips. Model/resolution are settings; the cheapest listed 480p
+# model is the default. Billing is per output second, so the exact price is
+# quoted through /video/quote before anything is queued. Nothing spends by default.
+AI_CLIP_MODEL = os.environ.get("PROMO_AI_MODEL", "kling-v4-5-preview-text-to-video")
+AI_CLIP_IMAGE_MODEL = os.environ.get(
+    "PROMO_AI_IMAGE_MODEL", "kling-v4-5-preview-image-to-video"
+)
+AI_CLIP_RESOLUTION = os.environ.get("PROMO_AI_RESOLUTION", "480p")
+AI_CLIP_DURATION = "5s"
+AI_CLIP_ASPECT = "9:16"
+AI_CLIP_ESTIMATE = 0.31  # docs: $0.0613/s at 480p for 5s
+VENICE_BASE = os.environ.get("VENICE_API_BASE", "https://api.venice.ai/api/v1").rstrip("/")
+POLL_SECONDS = 5
+POLL_LIMIT_S = 600
 
 CARD = """<html><body style="margin:0;width:{W}px;height:{H}px;background:
 radial-gradient(circle at 50% 30%,#12382c,#07110d 70%);display:flex;flex-direction:column;
@@ -155,7 +172,144 @@ def _recording_clip(source, mp3, seconds, out):
     )
 
 
-def make(spec, out):
+def _venice_image_url(image):
+    """Accept a URL as-is; encode a local file as a base64 data URL."""
+    value = str(image or "").strip()
+    if not value:
+        return None
+    if value.startswith(("http://", "https://", "data:")):
+        return value
+    path = Path(value)
+    mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _venice_key():
+    """Read VENICE_API_KEY by name only; never print or store the value."""
+    key = os.environ.get("VENICE_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        lines = (Path.home() / ".master_ai_keys").read_text().splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        match = re.match(r"^\s*(?:export\s+)?VENICE_API_KEY=(.*)$", line)
+        if match:
+            return match.group(1).strip().strip("\"'")
+    return ""
+
+
+def _venice_post(url, token, payload, timeout=60):
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept-Language": "en-US,en",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.headers.get("Content-Type", ""), response.read()
+
+
+def fetch_ai_clip(scene, out, *, confirm=False, base=None, key=None, sleep=None):
+    """Quote, queue, poll and download one Venice clip. Dry run does nothing.
+
+    The key is read by name (VENICE_API_KEY) and is never printed, logged or
+    written to a file. With no --confirm-spend there is no network call at all.
+    """
+    prompt = str(scene.get("prompt") or "").strip()
+    if not prompt:
+        raise ValueError("ai_clip scene needs a prompt")
+    model = str(scene.get("model") or AI_CLIP_MODEL)
+    resolution = str(scene.get("resolution") or AI_CLIP_RESOLUTION)
+    duration = str(scene.get("duration") or AI_CLIP_DURATION)
+    aspect = str(scene.get("aspect_ratio") or AI_CLIP_ASPECT)
+    image = _venice_image_url(scene.get("image"))
+    if image and model == AI_CLIP_MODEL:
+        model = AI_CLIP_IMAGE_MODEL
+
+    if not confirm:
+        print(
+            f"DRY RUN: AI clip prompt: {prompt!r}; model {model}; "
+            f"resolution {resolution}; duration {duration}; "
+            f"estimated ${AI_CLIP_ESTIMATE:.2f}; no network call, no spend."
+        )
+        return False
+
+    token = key if key is not None else _venice_key()
+    if not token:
+        raise RuntimeError("VENICE_API_KEY is not set — no clip was queued")
+    root = (base or VENICE_BASE).rstrip("/")
+    nap = sleep or time.sleep
+    price_payload = {
+        "model": model, "duration": duration, "resolution": resolution,
+        "aspect_ratio": aspect,
+    }
+    try:
+        _type, raw = _venice_post(root + "/video/quote", token, price_payload)
+        price = float(json.loads(raw).get("quote", 0))
+    except Exception:
+        raise RuntimeError("Venice quote failed")
+    print(f"Venice quote: ${price:.3f} for {duration} at {resolution}.")
+
+    queue_payload = {
+        "model": model, "prompt": prompt, "duration": duration,
+        "resolution": resolution, "aspect_ratio": aspect,
+    }
+    if image:
+        queue_payload["image_url"] = image
+    try:
+        _type, raw = _venice_post(root + "/video/queue", token, queue_payload)
+        queued = json.loads(raw)
+    except Exception:
+        raise RuntimeError("Venice queue request failed")
+    queue_id = str(queued.get("queue_id") or "")
+    if not queue_id:
+        raise RuntimeError("Venice did not return a queue id")
+    model = str(queued.get("model") or model)
+    download_url = queued.get("download_url")
+
+    deadline = time.monotonic() + POLL_LIMIT_S
+    body = b""
+    while True:
+        try:
+            content_type, raw = _venice_post(
+                root + "/video/retrieve", token,
+                {"model": model, "queue_id": queue_id}, timeout=120,
+            )
+        except Exception:
+            raise RuntimeError("Venice status check failed")
+        if "video/mp4" in content_type:
+            body = raw
+            break
+        status = json.loads(raw or b"{}")
+        if status.get("error") or str(status.get("status") or "").upper() in ("FAIL", "FAILED", "ERROR"):
+            raise RuntimeError("Venice video job failed")
+        if str(status.get("status") or "").upper() == "COMPLETED":
+            if not download_url:
+                raise RuntimeError("Venice video has no download URL")
+            try:
+                with urllib.request.urlopen(download_url, timeout=120) as response:
+                    body = response.read()
+            except Exception:
+                raise RuntimeError("Venice video download failed")
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Venice video job timed out")
+        nap(POLL_SECONDS)
+
+    if b"ftyp" not in body[:16]:
+        raise RuntimeError("Venice video download is not an mp4")
+    Path(out).write_bytes(body)
+    print(f"AI clip ready ({len(body)} bytes); charged at the quoted price above.")
+    return True
+
+
+def make(spec, out, confirm_spend=False):
     tmp = Path(tempfile.mkdtemp(prefix="promo_"))
     clips = []
     for i, s in enumerate(spec["scenes"]):
@@ -163,7 +317,15 @@ def make(spec, out):
         kind = s.get("type", "title")
         asyncio.run(speak(s["line"], spec.get("voice", DEFAULT_VOICE), mp3))
         seconds = duration(mp3) + BREATH_S
-        if kind == "recording":
+        if kind == "ai_clip":
+            source = tmp / f"{i}_ai.mp4"
+            got_clip = fetch_ai_clip(s, source, confirm=confirm_spend)
+            if got_clip:
+                _recording_clip(source, mp3, seconds, mp4)
+            else:
+                card_png(spec.get("brand", ""), s.get("title", "AI clip (dry run)"), png)
+                _image_clip(png, mp3, seconds, mp4)
+        elif kind == "recording":
             _recording_clip(s["path"], mp3, seconds, mp4)
         else:
             if kind == "screenshot":
@@ -292,6 +454,10 @@ def main(argv=None):
     make_cmd = sub.add_parser("make", help="render scenes.json to mp4")
     make_cmd.add_argument("script")
     make_cmd.add_argument("output")
+    make_cmd.add_argument(
+        "--confirm-spend", action="store_true",
+        help="actually quote, queue and pay for Venice AI clips"
+    )
     script_cmd = sub.add_parser("script", help="write scenes.json from one sentence")
     script_cmd.add_argument("sentence")
     script_cmd.add_argument("output")
@@ -304,12 +470,18 @@ def main(argv=None):
         # Legacy bare invocation: python3 promo.py scenes.json out.mp4
         script = getattr(args, "script", None) or (argv or [None, None])[0]
         output = getattr(args, "output", None) or (argv or [None, None])[1]
-        make(json.loads(Path(script).read_text()), output)
+        make(
+            json.loads(Path(script).read_text()), output,
+            confirm_spend=bool(getattr(args, "confirm_spend", False)),
+        )
 
 
 if __name__ == "__main__":
-    # Keep the original two-argument invocation working.
-    if len(sys.argv) > 1 and sys.argv[1] not in ("make", "script", "-h", "--help"):
-        make(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2])
+    # Keep the original two-argument invocation working, with an optional flag.
+    args = list(sys.argv[1:])
+    confirm = "--confirm-spend" in args
+    args = [argument for argument in args if argument != "--confirm-spend"]
+    if args and args[0] not in ("make", "script", "-h", "--help"):
+        make(json.loads(Path(args[0]).read_text()), args[1], confirm_spend=confirm)
     else:
-        main()
+        main(args)
